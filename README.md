@@ -53,4 +53,6 @@ Verified: `go test -race ./...` (store, queue, lease, controller including the r
 
 Not real: the store and the lease are in memory in one process, so this shows the logic and the failure handling, not a distributed deployment. A real one puts both on a consensus store (etcd, or DynamoDB conditional writes) and runs replicas in separate regions. The cloud is a fake. Nothing here has run against a cloud API or a Kubernetes cluster.
 
+Contributing: see [CONTRIBUTING.md](CONTRIBUTING.md). Good first issues are labelled.
+
 MIT licensed.

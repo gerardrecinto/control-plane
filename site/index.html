@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>control-plane: reconcilers, fair queue, leases and fencing in Go</title><meta name="description" content="A small cloud control plane in Go with desired-state reconciliation, per-tenant fair queueing, leader election with fencing and region failover.">
+<style>
+:root{--bg:#fff;--fg:#14171a;--mut:#5b6670;--line:#dfe4e8;--card:#f6f8fa;--acc:#0a5bd3;--ok:#0f7a3d;--bad:#b3261e;--code:#eef1f4}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1114;--fg:#e8ecef;--mut:#93a0ab;--line:#262c32;--card:#161b20;--acc:#6aa8ff;--ok:#4cc37e;--bad:#ff7b72;--code:#1c2229}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:960px;margin:0 auto;padding:32px 20px 80px}
+h1{font-size:2.2rem;line-height:1.15;margin:0 0 10px}h2{font-size:1.35rem;margin:44px 0 12px;border-top:1px solid var(--line);padding-top:24px}
+p{margin:0 0 12px}.lead{font-size:1.15rem;color:var(--mut);max-width:720px}
+a{color:var(--acc)}code,pre{font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);border-radius:6px}
+code{padding:1px 5px}pre{padding:12px 14px;overflow:auto;margin:0 0 12px}pre code{padding:0;background:none}
+.btns{display:flex;gap:10px;flex-wrap:wrap;margin:18px 0}.btn{display:inline-block;padding:9px 16px;border-radius:8px;border:1px solid var(--line);text-decoration:none;font-weight:600;background:var(--card);color:var(--fg)}
+.btn.p{background:var(--acc);border-color:var(--acc);color:#fff}
+table{border-collapse:collapse;width:100%;font-size:14px;margin:8px 0 16px}th,td{text-align:left;padding:7px 9px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--mut);font-weight:600}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin:12px 0}
+.ok{color:var(--ok);font-weight:700}.bad{color:var(--bad);font-weight:700}.mut{color:var(--mut)}
+label{display:inline-block;margin:4px 14px 4px 0;font-size:14px}input[type=number]{width:80px;padding:4px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
+button{font:inherit;cursor:pointer;padding:7px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg)}button:hover{border-color:var(--acc)}
+textarea,select{width:100%;font:13px ui-monospace,Menlo,monospace;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 12px}.chip{padding:3px 9px;border-radius:99px;border:1px solid var(--line);font-size:13px;background:var(--bg)}.chip.q{border-color:var(--ok);color:var(--ok);font-weight:700}
+.small{font-size:13px}footer{margin-top:48px;color:var(--mut);font-size:14px}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+</style></head><body><main>
+
+<h1>control-plane</h1>
+<p class="lead">A small cloud control plane in Go. Tenants declare databases, reconcilers make the cloud match, and it survives lost responses, resources deleted behind its back, a region outage and a leader that hangs. Standard library only.</p>
+<div class="btns"><a class="btn p" href="https://github.com/gerardrecinto/control-plane">View on GitHub</a><a class="btn" href="#replay">Failure replay</a><a class="btn" href="#fair">Fair queue</a></div>
+<pre><code>go run ./cmd/cpdemo
+go test -race ./...</code></pre>
+
+<h2 id="replay">Failure replay</h2>
+<p>This is the recorded output of <code>go run ./cmd/cpdemo</code>, one scenario at a time. Time is a fake clock, so it is the same every run.</p>
+<div class="card"><p><strong id="stepTitle"></strong> <span class="mut small" id="stepNo"></span></p><pre><code id="stepBody"></code></pre>
+<button id="prev">Previous</button> <button id="next">Next</button></div>
+
+<h2>Architecture</h2>
+<pre><code>tenant spec --> store (versions, finalizers, quota) --watch / resync--> fair queue
+                                                                          |
+                         leader only: reconciler  <-------- lease + fencing token
+                                  |
+                          cloud API (rejects stale tokens)</code></pre>
+<table>
+<tr><th>Piece</th><th>What it guarantees</th></tr>
+<tr><td>Store</td><td>Versioned objects, <code>generation</code> bumps only on spec change, conflict on stale <code>resourceVersion</code>, per-tenant quota, finalizers</td></tr>
+<tr><td>Queue</td><td>One worker per key, repeated adds collapse, backoff to 5 minutes, tenants served round robin</td></tr>
+<tr><td>Reconciler</td><td>Level-triggered and idempotent: create, update in place, recreate after drift, fail over by region, delete through a finalizer</td></tr>
+<tr><td>Lease</td><td>Leader election with a token that only goes up. The cloud refuses a lower token</td></tr>
+</table>
+
+<h2 id="fair">Noisy tenant, quiet tenant</h2>
+<p>One tenant has a large backlog, two others have one database each. Move the slider and compare who gets served first.</p>
+<label>Noisy backlog <input type="range" id="n" min="5" max="200" value="100"> <span id="nv">100</span></label>
+<p class="small mut">First-in first-out</p><div class="chips" id="fifo"></div>
+<p class="small mut">Round robin per tenant (what the queue does)</p><div class="chips" id="rr"></div>
+
+<h2>Decisions</h2>
+<table>
+<tr><th>Choice</th><th>Why</th><th>Cost</th></tr>
+<tr><td>Level-triggered reconcile</td><td>A dropped event, a restart or a second leader costs one extra pass, never a missed change</td><td>A read of the world on every pass</td></tr>
+<tr><td>Fencing at the cloud API</td><td>A paused leader still believes it leads; the cloud refuses its write</td><td>Needs a provisioning API that checks a token</td></tr>
+<tr><td>Failover creates a new instance</td><td>The only option when the region is gone; the old one is deleted when the region returns</td><td>Two instances until then</td></tr>
+<tr><td>Sticky placement</td><td>A healthy database is never moved because an earlier region came back</td><td>May stay in a less preferred region</td></tr>
+<tr><td>Delete blocks while the region is down</td><td>The finalizer stays so the instance is never orphaned</td><td>A stuck delete during an outage</td></tr>
+</table>
+
+<h2>What is verified</h2>
+<p><code>go test -race ./...</code> covers the store, queue, lease and controller, including a leader failover with a zombie leader and a run with real workers. CI runs them and the demo.</p>
+<p><strong>Not real:</strong> the store and lease are in memory in one process, and the cloud is a fake. A real deployment puts both on a consensus store (etcd, or DynamoDB conditional writes) and runs replicas in separate regions.</p>
+
+<footer>Source and tests: <a href="https://github.com/gerardrecinto/control-plane">github.com/gerardrecinto/control-plane</a>. MIT licensed.</footer>
+</main><script>const STEPS=[{"title": "two tenants, one noisy (60 databases) and one quiet (1), one leader", "lines": ["first 6 keys dequeued: noisy/db-00 quiet/orders noisy/db-01 noisy/db-02 noisy/db-03 noisy/db-04", "[us-west] us-west became leader, fence 1", "quiet/orders phase=Ready region=us-west cloud=db-0001", "cloud instances: 61, west leader=true east leader=false"]}, {"title": "someone deletes quiet/orders in the console", "lines": ["[us-west] quiet/orders: db-0001 vanished, recreating", "quiet/orders phase=Ready region=us-west cloud=db-0062"]}, {"title": "us-west goes down: databases fail over to us-east", "lines": ["[us-west] quiet/orders: failing over us-west to us-east", "quiet/orders phase=Ready region=us-east cloud=db-0064"]}, {"title": "the us-west control plane replica stops; us-east takes the lease after the TTL", "lines": ["at 5s east leader=false", "[us-east] us-east became leader, fence 2", "at 11s east leader=true"]}, {"title": "us-west recovers; the stale old instances are cleaned up, nothing flaps back", "lines": ["quiet/orders phase=Ready region=us-east cloud=db-0064", "cloud instances: 61 (one per database)"]}, {"title": "the old leader wakes up and tries to write with its old fencing token", "lines": ["reconcile error: stale fencing token"]}]
+const $=id=>document.getElementById(id);let i=0;
+function show(){const s=STEPS[i];$('stepTitle').textContent=s.title;$('stepNo').textContent=`(${i+1} of ${STEPS.length})`;$('stepBody').textContent=s.lines.join('\n');$('prev').disabled=i===0;$('next').disabled=i===STEPS.length-1}
+$('prev').onclick=()=>{i--;show()};$('next').onclick=()=>{i++;show()};show();
+function sim(){const n=+$('n').value;$('nv').textContent=n;
+ const fifo=[];for(let k=0;k<n;k++)fifo.push('noisy');fifo.push('quiet1','quiet2');
+ const q={noisy:n,quiet1:1,quiet2:1};const rr=[];const ring=['noisy','quiet1','quiet2'];let p=0;
+ while(rr.length<12&&ring.length){const t=ring[p%ring.length];rr.push(t);q[t]--;if(q[t]===0){ring.splice(p%ring.length,1)}else p++}
+ const chip=(t,k)=>`<span class="chip${t.startsWith('quiet')?' q':''}">${k+1}. ${t}</span>`;
+ $('fifo').innerHTML=fifo.slice(0,12).map((t,k)=>chip(t,k)).join('')+`<span class="chip">... quiet1 is #${n+1}</span>`;
+ $('rr').innerHTML=rr.map((t,k)=>chip(t,k)).join('')}
+$('n').addEventListener('input',sim);sim();
+</script></body></html>

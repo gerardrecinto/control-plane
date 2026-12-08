@@ -1,5 +1,7 @@
 # control-plane
 
+**Live site: [https://gerardrecinto.github.io/control-plane/](https://gerardrecinto.github.io/control-plane/)**
+
 A small cloud control plane in Go: tenants declare databases, reconcilers make the cloud match, and the whole thing survives lost responses, deleted resources, a region outage and a leader that hangs. Standard library only.
 
 ```
